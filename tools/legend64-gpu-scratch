@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2026 The SymbiFlow Authors.
+#
+# Use of this source code is governed by a ISC-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/ISC
+#
+# SPDX-License-Identifier: ISC
+"""Make a scratch copy of legend64 with the Lumiere GPU for the legend64-gpu test.
+
+legend64 (an RV64GC SoC for the VC707) is built by a Vivado script, build.tcl, from
+several trees: its own, the Lumiere GPU's, LiteDRAM's generated core and firmware
+images.  This copies what that script hands to synth_design into one directory
+(third_party/cores/legend64-gpu by default, which git ignores), with the build's
+top-level parameters written into the copy of chip_top.sv (sv-tests has no
+metadata for parameters) and its file names pointing into the copy.
+generators/legend64-gpu then makes the test from manifest.json there.
+
+The file list comes from Vivado: either a dump made before (--dump FILE), or this
+runs Vivado on build.tcl, under the environment build.tcl reads (LEGEND_GPU, the
+clock and so on), and stops it at synth_design (--build-tcl FILE [--vivado BIN]).
+The sources are copied as they are.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+DUMP_TCL = r"""
+rename synth_design _synth_design
+proc synth_design {args} {
+  set f [open $::env(DUMP) w]
+  puts $f "ARGS [list {*}$args]"
+  foreach x [get_files -all] { puts $f "FILE [get_property FILE_TYPE [get_files $x]] $x" }
+  close $f; exit 0
+}
+source $::env(BUILD_TCL)
+"""
+
+HDL = ('.v', '.sv', '.vh', '.svh', '.h', '.inc', '.hex', '.mem', '.init')
+
+
+def run_vivado(vivado, build_tcl, dump):
+    with tempfile.TemporaryDirectory() as tmp:
+        tcl = os.path.join(tmp, 'dump.tcl')
+        with open(tcl, 'w') as f:
+            f.write(DUMP_TCL)
+        env = dict(os.environ, DUMP=dump, BUILD_TCL=build_tcl)
+        r = subprocess.run(
+            [vivado, '-mode', 'batch', '-nojournal', '-nolog', '-source', tcl],
+            cwd=tmp,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True)
+        if not os.path.exists(dump):
+            sys.exit(r.stdout[-3000:] + '\nVivado gave no file list')
+
+
+def tcl_words(s):
+    """Splits a Tcl list (the ARGS line), braces grouping."""
+    words, i = [], 0
+    while i < len(s):
+        if s[i].isspace():
+            i += 1
+        elif s[i] == '{':
+            depth, j = 1, i + 1
+            while depth:
+                depth += {'{': 1, '}': -1}.get(s[j], 0)
+                j += 1
+            words.append(s[i + 1:j - 1])
+            i = j
+        else:
+            j = i
+            while j < len(s) and not s[j].isspace():
+                j += 1
+            words.append(s[i:j])
+            i = j
+    return words
+
+
+def read_dump(dump):
+    args, files = [], []
+    with open(dump) as f:
+        for line in f:
+            if line.startswith('ARGS '):
+                args = tcl_words(line[5:].strip())
+            elif line.startswith('FILE '):
+                kind, path = line[5:].strip().split(' ', 1)
+                if kind in ('Verilog', 'SystemVerilog', 'Verilog Header'):
+                    files.append(path)
+    opts = {'top': '', 'incdirs': [], 'defines': [], 'generics': []}
+    i = 0
+    while i < len(args):
+        a, v = args[i], args[i + 1] if i + 1 < len(args) else ''
+        if a == '-top':
+            opts['top'] = v
+        elif a == '-include_dirs':
+            opts['incdirs'] += tcl_words(v)
+        elif a == '-verilog_define':
+            opts['defines'].append(v)
+        elif a == '-generic':
+            opts['generics'].append(v.split('=', 1))
+        else:
+            i -= 1
+        i += 2
+    if not files or not opts['top']:
+        sys.exit(f'{dump}: no files or no top module')
+    return files, opts
+
+
+def primitive_stubs(sources, models):
+    """Port-only modules for the primitives the sources instantiate, from Yosys's models.
+
+    Their bodies are left out: timing checks and behaviour are the models', and some tools
+    refuse those (slang: parameters in state-dependent path conditions)."""
+    text = ''.join(open(s, errors='replace').read() for s in sources)
+    defined = set(re.findall(r'^\s*module\s+(\w+)', text, re.M))
+    out = []
+    for path in models:
+        lib = open(path).read()
+        for m in re.finditer(r'^module\s+(\w+)(.*?)^endmodule', lib, re.M | re.S):
+            name, body = m.group(1), m.group(2)
+            if name in defined or not re.search(
+                    r'^\s*' + name + r'\s*(#|\w+\s*\()', text, re.M):
+                continue
+            defined.add(name)
+            # the header: up to the ';' after the balanced #( ) and ( ) groups
+            depth, i = 0, 0
+            while i < len(body):
+                c = body[i]
+                depth += {'(': 1, ')': -1}.get(c, 0)
+                if c == ';' and depth == 0:
+                    break
+                i += 1
+            decls = re.findall(r'^\s*(?:input|output|inout|parameter)\b[^;]*;',
+                               body[i + 1:], re.M)
+            out.append('module ' + name + body[:i + 1] + '\n' +
+                       '\n'.join(d.strip() for d in decls) + '\nendmodule\n')
+    return out
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    p.add_argument('--dump', help='a file list Vivado gave before')
+    p.add_argument('--build-tcl', help="legend64's build.tcl, to ask Vivado")
+    p.add_argument('--vivado', default=shutil.which('vivado') or 'vivado')
+    p.add_argument(
+        '--models',
+        nargs='*',
+        default=[
+            os.path.join(here, '..', 'third_party', 'tools', 'yosys',
+                         'techlibs', 'xilinx', n)
+            for n in ('cells_sim.v', 'cells_xtra.v')
+        ],
+        help='Xilinx primitive models to take port-only stubs from')
+    p.add_argument('--save-dump', help='keep the file list Vivado gives here')
+    p.add_argument(
+        '--out',
+        default=os.path.join(here, '..', 'third_party', 'cores',
+                             'legend64-gpu'))
+    o = p.parse_args()
+
+    dump = o.dump
+    if not dump:
+        if not o.build_tcl:
+            p.error('give --dump or --build-tcl')
+        dump = o.save_dump or os.path.join(tempfile.mkdtemp(), 'dump.txt')
+        run_vivado(o.vivado, os.path.abspath(o.build_tcl), dump)
+    files, opts = read_dump(dump)
+
+    out = os.path.abspath(o.out)
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    root = os.path.commonpath(files + opts['incdirs'])
+    copies = {}
+
+    def copy(src):
+        src = os.path.abspath(src)
+        if src not in copies:
+            dst = os.path.join(out, 'src', os.path.relpath(src, root))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            copies[src] = dst
+        return copies[src]
+
+    srcs = [copy(f) for f in files]
+    incdirs = []
+    for d in opts['incdirs']:
+        for top, _, names in os.walk(d):
+            for n in names:
+                if n.endswith(HDL):
+                    copy(os.path.join(top, n))
+        incdirs.append(os.path.join(out, 'src', os.path.relpath(d, root)))
+        os.makedirs(incdirs[-1], exist_ok=True)
+
+    # the top's parameters as the build sets them, files among them copied
+    top_src = next((s for s in srcs if re.search(
+        r'^\s*module\s+' + re.escape(opts['top']) + r'\b',
+        open(s).read(), re.M)), None)
+    if top_src is None:
+        sys.exit(f"no file declares module {opts['top']}")
+    text = open(top_src).read()
+    # the declarations from the module line on (not its ports' end: comments there have ');')
+    start = text.index('module ' + opts['top'])
+    head = text[start:]
+    params = {}
+    for name, val in opts['generics']:
+        if os.path.isabs(val):
+            prefix = os.path.basename(val)
+            found = [
+                os.path.join(os.path.dirname(val), n)
+                for n in sorted(os.listdir(os.path.dirname(val)))
+                if n.startswith(prefix)
+            ]
+            if not found:
+                sys.exit(f'{name}={val}: no such file')
+            for f in found:
+                copy(f)
+            val = '"' + os.path.join(
+                out, 'src', os.path.relpath(val, root)) + '"'
+        head, n = re.subn(
+            r'(\bparameter\b[^=;]*?\b' + re.escape(name) + r'\s*=\s*)'
+            r'("[^"]*"|[^,\s)/]+)', lambda m: m.group(1) + val, head, count=1)
+        if n != 1:
+            sys.exit(f"{opts['top']} has no parameter {name}")
+        params[name] = val
+    with open(top_src, 'w') as f:
+        f.write(text[:start] + head)
+
+    stubs = primitive_stubs(srcs, o.models)
+    stub_file = os.path.join(out, 'xilinx_primitives.v')
+    with open(stub_file, 'w') as f:
+        f.write('// Port-only Xilinx primitives (the design instantiates them), from '
+                'Yosys techlibs/xilinx\n// (ISC licence, Copyright (C) 2012 - 2026 '
+                'Claire Xenia Wolf and others)\n\n' + '\n'.join(stubs))
+    srcs.insert(0, stub_file)
+
+    manifest = {
+        'top_module': opts['top'],
+        'files': srcs,
+        'incdirs': incdirs,
+        'defines': opts['defines'],
+        'parameters': params,
+    }
+    with open(os.path.join(out, 'manifest.json'), 'w') as f:
+        json.dump(manifest, f, indent=1)
+    print(f'{out}: {len(stubs)} primitives, {len(srcs) - 1} sources, {len(copies) - len(srcs)} more files, '
+          f'top {opts["top"]}, parameters {", ".join(params)}')
+
+
+if __name__ == '__main__':
+    main()

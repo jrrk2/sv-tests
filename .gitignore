@@ -3,3 +3,6 @@ build
 tests/generated
 __pycache__
 venv
+
+# a scratch copy of legend64 with the Lumiere GPU (tools/legend64-gpu-scratch)
+third_party/cores/legend64-gpu/

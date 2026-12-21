@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2026 The SymbiFlow Authors.
+#
+# Use of this source code is governed by a ISC-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/ISC
+#
+# SPDX-License-Identifier: ISC
+
+# legend64 with the Lumiere GPU, from the scratch copy tools/legend64-gpu-scratch makes
+# (third_party/cores/legend64-gpu); without one there is no test.  The Xilinx primitives it
+# instantiates are in the copy, as port-only modules from Yosys's models.
+
+import json
+import os
+import sys
+
+templ = """/*
+:name: legend64-gpu
+:description: legend64 (RV64GC, vector, two-issue) with the Lumiere GPU, the VC707 SoC
+:files: {files}
+:incdirs: {incdirs}
+:defines: {defines}
+:tags: legend64-gpu
+:top_module: {top}
+:results_group: cores
+:timeout: 3600
+*/
+"""
+
+try:
+    third_party_dir = os.environ['THIRD_PARTY_DIR']
+    tests_dir = os.environ['TESTS_DIR']
+except KeyError:
+    print("Export the THIRD_PARTY_DIR and TESTS_DIR variables first")
+    sys.exit(1)
+
+try:
+    tests_subdir = sys.argv[1]
+except IndexError:
+    print("Usage: ./generator <subdir>")
+    sys.exit(1)
+
+scratch = os.path.abspath(os.path.join(third_party_dir, "cores", "legend64-gpu"))
+manifest = os.path.join(scratch, "manifest.json")
+if not os.path.exists(manifest):
+    print(f"no {manifest}: run tools/legend64-gpu-scratch to make the legend64-gpu test")
+    sys.exit(0)
+with open(manifest) as f:
+    m = json.load(f)
+
+test_dir = os.path.join(tests_dir, 'generated', tests_subdir)
+os.makedirs(test_dir, exist_ok=True)
+with open(os.path.join(test_dir, "legend64-gpu.sv"), "w") as f:
+    f.write(
+        templ.format(
+            files=' '.join(m['files']),
+            incdirs=' '.join(m['incdirs']),
+            defines=' '.join(m['defines']),
+            top=m['top_module']))
