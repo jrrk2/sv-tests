@@ -11,7 +11,8 @@
 
 # legend64 with the Lumiere GPU, from the scratch copy tools/legend64-gpu-scratch makes
 # (third_party/cores/legend64-gpu); without one there is no test.  The Xilinx primitives it
-# instantiates are in the copy, as port-only modules from Yosys's models.
+# instantiates are in the copy, as port-only modules from Yosys's models.  Lumiere uses signals
+# before it declares them, which Vivado accepts: Verilator is told to accept it too.
 
 import json
 import os
@@ -25,6 +26,7 @@ templ = """/*
 :defines: {defines}
 :tags: legend64-gpu
 :top_module: {top}
+:runner_verilator_flags: -Wno-USEBEFOREDECL
 :results_group: cores
 :timeout: 3600
 */
